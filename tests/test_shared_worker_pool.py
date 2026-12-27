@@ -47,6 +47,7 @@ from shared_worker_pool.pool import (
     run_persistent_app_worker,
 )
 from shared_worker_pool.runtime import LauncherRequestError
+from shared_worker_pool.partitions import Fallback, claim_deadline
 
 
 def _config(root: Path, apps: tuple[PoolAppProfile, ...]) -> PoolConfig:
@@ -98,6 +99,94 @@ def _synthetic_ready_quarantine(
     )
     pending.rename(ready)
     return ready, identity
+
+
+class PartitionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.app = PoolAppProfile("batch", "https://example.test", self.root / "token", self.root,
+                                  "python", "example.worker", "caida")
+        self.fallback = Fallback("short", "batch", 180, 1500)
+        self.config = replace(_config(self.root, (self.app,)), fallback=self.fallback)
+        self.inventory = """a ada_cpu_long mixed 28/4/0/32 96000 84000
+a short mixed 28/4/0/32 96000 84000
+b short mixed 12/20/0/32 96000 72000
+c short drained 0/32/0/32 96000 0"""
+        self.status = {"clusterWorkersEnabled": True, "jobs": {"queuedUnclaimed": 8, "runningTotal": 0}}
+
+    def poll(self, rows, *, inventory=None, config=None):
+        with (patch.object(pool_module, "fetch_app_status", return_value=self.status),
+              patch.object(pool_module, "slurm_job_rows", return_value=rows),
+              patch.object(pool_module, "submit_pool_workers", return_value="sent") as submit,
+              patch("subprocess.run", return_value=Mock(stdout=self.inventory if inventory is None else inventory))):
+            poll_launcher_once(config or self.config)
+            return [(args[0].partition, args[0].time_limit, args[1]) for args, _ in submit.call_args_list]
+
+    def test_shared_nodes_count_once_and_short_is_memory_limited(self):
+        self.assertEqual(self.poll([]), [("ada_cpu_long", "12:00:00", 4), ("short", "180", 4)])
+        self.assertEqual(self.poll([], inventory="broken"), [("ada_cpu_long", "12:00:00", 8)])
+        self.assertEqual(self.poll([], config=replace(self.config, max_jobs=3)),
+                         [("ada_cpu_long", "12:00:00", 2), ("short", "180", 1)])
+        self.assertEqual(self.poll([], inventory=self.inventory.replace("28/4", "0/32").replace("84000", "0")),
+                         [("ada_cpu_long", "12:00:00", 8)])
+
+    def test_submission_marks_only_short_tasks(self):
+        short = replace(self.config, partition="short", time_limit="180")
+        with patch("subprocess.run", return_value=Mock(stdout="ok")) as submit:
+            pool_module.submit_pool_workers(short, 2)
+            env = submit.call_args.kwargs["env"]
+            self.assertEqual(env["SHARED_POOL_FALLBACK_APP"], "batch")
+            self.assertEqual(env["TIME_LIMIT"], "180")
+            self.assertEqual(env["PARTITION"], "short")
+            self.assertEqual(env["JOB_NAME"], self.config.job_name)
+            pool_module.submit_pool_workers(self.config, 1)
+            self.assertNotIn("SHARED_POOL_FALLBACK_APP", submit.call_args.kwargs["env"])
+
+    def test_pending_long_arrays_allow_bounded_fallback_without_repeating(self):
+        rows = ["ada_cpu_long|RUNNING|a"] * 3 + ["ada_cpu_long|PENDING|(Priority)"] * 5
+        self.assertEqual(self.poll(rows), [("short", "180", 3)])
+        self.assertEqual(self.poll(rows + ["short|PENDING|(Resources)"] * 3), [])
+        self.assertEqual(self.poll(rows, config=replace(self.config, max_jobs=8)), [])
+        self.assertEqual(self.poll(["ada_cpu_long|PENDING|(Dependency)"] * 8), [])
+        self.assertEqual(self.poll(rows, config=replace(self.config, max_submit_per_cycle=1)),
+                         [("short", "180", 1)])
+
+    def test_short_allocations_cannot_mask_other_apps_or_bypass_drain(self):
+        other = replace(self.app, name="other")
+        self.assertEqual(self.poll(["short|RUNNING|b"] * 6, config=replace(self.config, apps=(other,))),
+                         [("ada_cpu_long", "12:00:00", 8)])
+        self.status["restartDrainActive"] = True
+        self.assertEqual(self.poll(["ada_cpu_long|PENDING|(Resources)"]), [])
+
+    def test_deadline_and_app_restriction_survive_multi_prompt_delegate(self):
+        needs = [AppNeed("other", 999, 0, 1), AppNeed("batch", 2, 0, 1)]
+        config = replace(self.config, apps=(self.app, replace(self.app, name="other")))
+        now = [10000]
+        def finish(app, **kwargs):
+            self.assertEqual(app.name, "batch")
+            self.assertEqual(app.env["SHARED_POOL_CLAIM_DEADLINE"], "19300")
+            now[0] = 19400
+            return 0
+        with (patch.dict("os.environ", {"SLURM_JOB_PARTITION": "short", "SLURM_JOB_START_TIME": "10000",
+                                        "SLURM_JOB_END_TIME": "20800"}, clear=True),
+              patch("time.time", side_effect=lambda: now[0]),
+              patch.object(pool_module, "pool_worker_should_retire", return_value=False),
+              patch.object(pool_module, "read_dispatch_state_needs", return_value=needs),
+              patch.object(pool_module, "claim_persistent_warm_app") as warm,
+              patch.object(pool_module, "run_app_worker_once", side_effect=finish) as run):
+            self.assertEqual(pool_module.run_pool_worker(config, worker_id="test", scratch_root=self.root), 0)
+            run.assert_called_once()
+            warm.assert_not_called()
+
+    def test_missing_allocation_times_fail_closed_and_shorter_end_wins(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(claim_deadline(self.fallback), 0)
+        with patch.dict("os.environ", {"SLURM_JOB_START_TIME": "5000"}, clear=True):
+            self.assertEqual(claim_deadline(self.fallback), 14300)
+        with patch.dict("os.environ", {"SLURM_JOB_START_TIME": "5000", "SLURM_JOB_END_TIME": "15000"}):
+            self.assertEqual(claim_deadline(self.fallback), 13500)
 
 
 class SharedWorkerPoolTests(unittest.TestCase):

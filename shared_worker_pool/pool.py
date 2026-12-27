@@ -26,7 +26,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterator
 
+from shared_worker_pool.partitions import Fallback, allocation_counts, claim_deadline, plan_submissions
 from shared_worker_pool.runtime import (
+    slurm_job_rows,
     LauncherRequestError,
     active_worker_summary,
     is_transient_control_error,
@@ -126,6 +128,7 @@ class PoolConfig:
     warm_lease_max_heartbeat_failures: int = 3
     warm_lease_cleanup_timeout_seconds: float = 0.25
     warm_lease_cleanup_defer_seconds: float = 1.0
+    fallback: Fallback | None = None
 
 
 @dataclass(frozen=True)
@@ -240,8 +243,14 @@ def load_pool_config(path: Path) -> PoolConfig:
         warm_lease_lock_stale_seconds,
         warm_lease_lock_timeout_seconds * 3.0,
     )
+    fallback = Fallback(**pool["fallback"]) if pool.get("fallback") else None
+    if fallback and (fallback.partition == pool.get("partition", "ada_cpu_long") or not any(
+        app.name == fallback.app and not app.persistent_warm_workers for app in apps
+    )):
+        raise ValueError("fallback requires a distinct partition and a non-persistent app")
     return PoolConfig(
         config_path=path.resolve(),
+        fallback=fallback,
         apps=tuple(apps),
         launcher_id=str(pool.get("launcher_id") or f"shared-launcher-{socket.gethostname()}"),
         partition=str(pool.get("partition") or "ada_cpu_long"),
@@ -1934,6 +1943,10 @@ def submit_pool_workers(config: PoolConfig, count: int, *, dry_run: bool = False
             "TASK_TIMEOUT_SECONDS": str(config.worker_task_timeout_seconds),
         }
     )
+    if config.fallback and config.partition == config.fallback.partition:
+        # Slurm exports the submit environment to each array task. Preserve the
+        # restriction even if the shared config changes before the job starts.
+        env["SHARED_POOL_FALLBACK_APP"] = config.fallback.app
     result = subprocess.run(
         [str(config.submit_script)],
         check=True,
@@ -2002,7 +2015,13 @@ def poll_launcher_once(config: PoolConfig, *, dry_run: bool = False, scale: Pool
     if status_failure_count and status_success_count == 0:
         raise LauncherRequestError("all enabled app status polls failed")
     squeue_started_at = time.monotonic()
-    live_jobs = live_slurm_job_count(config.job_name, config.slurm_user)
+    allocations = None
+    if config.fallback:
+        rows = slurm_job_rows(config.job_name, config.slurm_user, "%P|%T|%R")
+        allocations = allocation_counts(rows, config.partition, config.fallback.partition)
+        live_jobs = allocations.live
+    else:
+        live_jobs = live_slurm_job_count(config.job_name, config.slurm_user)
     squeue_seconds = time.monotonic() - squeue_started_at
     control_plane_seconds = time.monotonic() - control_started_at
     active = any(need.enabled and (need.queued_units or need.running_units) for need in needs)
@@ -2070,9 +2089,14 @@ def poll_launcher_once(config: PoolConfig, *, dry_run: bool = False, scale: Pool
         if os.path.lexists(warm_lease_state_path(config)):
             possible_old_workers = max(1, possible_old_workers)
         persistent_warm_tail_workers = min(max(0, live_jobs), possible_old_workers)
+    eligible = next((need for need in submission_needs
+                     if config.fallback and need.name == config.fallback.app), None)
+    app_target = eligible.target_workers_at(now=checked_at) if eligible else 0
+    # App-specific overflow cannot satisfy another app's demand.
+    excess = max(0, allocations.short - app_target) if allocations else 0
     count = desired_pool_submissions(
         submission_needs,
-        live_slurm_jobs=live_jobs,
+        live_slurm_jobs=live_jobs - excess,
         min_idle_workers=config.min_idle_workers,
         max_jobs=effective_max_jobs,
         max_submit_per_cycle=effective_max_submit_per_cycle,
@@ -2081,6 +2105,15 @@ def poll_launcher_once(config: PoolConfig, *, dry_run: bool = False, scale: Pool
         persistent_warm_tail_workers=persistent_warm_tail_workers,
         now=checked_at,
     )
+    short_count = 0
+    if allocations and config.fallback:
+        target = sum(need.target_workers_at(now=checked_at) for need in submission_needs)
+        primary_count, short_count = plan_submissions(
+            config, allocations, normal=count, target=target + persistent_warm_tail_workers,
+            app_target=app_target, queued=eligible.needed_workers if eligible else 0,
+            room=max(0, min(effective_max_jobs - live_jobs, effective_max_submit_per_cycle)),
+        )
+        count = primary_count + short_count
     need_text = ", ".join(
         (
             f"{need.name}:queued={need.queued_units}:running={need.running_units}:"
@@ -2101,14 +2134,25 @@ def poll_launcher_once(config: PoolConfig, *, dry_run: bool = False, scale: Pool
     launcher_log(
         f"shared status live={live_jobs} persistent_warm={len(persistent_warm_leases)} "
         f"persistent_warm_tail={persistent_warm_tail_workers} "
-        f"submit={count} {scale_text} {need_text}"
+        f"submit={count} fallback={short_count} {scale_text} {need_text}"
     )
     output = ""
     submitted = 0
-    if count > 0:
-        output = submit_pool_workers(config, count, dry_run=dry_run)
-        submitted = 0 if dry_run else count
-        launcher_log(output or f"submitted {count} shared worker job(s)")
+    if count > short_count:
+        output = submit_pool_workers(config, count - short_count, dry_run=dry_run)
+        submitted = 0 if dry_run else count - short_count
+        launcher_log(output or f"submitted {submitted} shared worker job(s)")
+    if short_count and config.fallback:
+        short_config = replace(config, partition=config.fallback.partition,
+                               time_limit=str(config.fallback.minutes))
+        try:
+            message = submit_pool_workers(short_config, short_count, dry_run=dry_run)
+            submitted += 0 if dry_run else short_count
+        except (OSError, subprocess.SubprocessError) as exc:
+            # Reconcile with Slurm on the next poll, including ambiguous timeouts.
+            message = f"fallback submission failed ({type(exc).__name__})"
+        launcher_log(message)
+        output = (output + " " + message).strip()
     write_dispatch_state(
         config,
         needs=needs,
@@ -2438,7 +2482,18 @@ def run_pool_worker(config: PoolConfig, *, worker_id: str, scratch_root: Path) -
     failures = 0
     next_warm_claim_at = started_at
     launcher_log(f"shared pool worker {worker_id} started")
+    deadline = None
+    marker = os.environ.get("SHARED_POOL_FALLBACK_APP")
+    partition = os.environ.get("SLURM_JOB_PARTITION")
+    if marker or (config.fallback and partition == config.fallback.partition):
+        if not config.fallback or marker not in (None, config.fallback.app) or partition != config.fallback.partition:
+            launcher_log(f"shared pool worker {worker_id} retiring after fallback config change")
+            return 0
+        deadline = claim_deadline(config.fallback)
     while True:
+        if deadline is not None and time.time() >= deadline:
+            launcher_log(f"shared pool worker {worker_id} retiring before allocation expiry")
+            return 0
         if pool_worker_should_retire(config):
             required_version = dispatch_required_worker_version(config) or "unknown"
             launcher_log(
@@ -2459,7 +2514,9 @@ def run_pool_worker(config: PoolConfig, *, worker_id: str, scratch_root: Path) -
             needs = refresh_dispatch_state_from_worker(config, worker_id=worker_id)
         now = time.monotonic()
         warm_app = None
-        if needs is not None and now >= next_warm_claim_at:
+        if deadline is not None:
+            needs = [need for need in needs or [] if need.name == config.fallback.app]
+        elif needs is not None and now >= next_warm_claim_at:
             try:
                 warm_app = claim_persistent_warm_app(config, needs, worker_id=worker_id)
             except WarmLeaseError as exc:
@@ -2502,6 +2559,10 @@ def run_pool_worker(config: PoolConfig, *, worker_id: str, scratch_root: Path) -
             time.sleep(config.worker_poll_seconds)
             continue
         app, _need = candidates[0]
+        if deadline is not None:
+            if time.time() >= deadline:
+                return 0
+            app = replace(app, env={**app.env, "SHARED_POOL_CLAIM_DEADLINE": str(deadline)})
         try:
             code = run_app_worker_once(
                 app,

@@ -202,16 +202,20 @@ def find_command(name: str) -> str | None:
 
 
 def live_slurm_job_count(job_name: str, user: str | None = None) -> int:
+    return len(slurm_job_rows(job_name, user, "%i"))
+
+
+def slurm_job_rows(job_name: str, user: str | None, output_format: str) -> list[str]:
     squeue = find_command("squeue")
     if not squeue:
         raise RuntimeError("squeue not found; run the launcher on a Slurm submit host such as newcastle.cs.ubc.ca")
     # Pending arrays are otherwise compressed to one row (e.g. 123_[0-95]),
     # which undercounts reserved workers and permits severe oversubmission.
-    command = [squeue, "--array", "-h", "-n", job_name, "-t", "PD,R,CF,CG", "-o", "%i"]
+    command = [squeue, "--array", "-h", "-n", job_name, "-t", "PD,R,CF,CG", "-o", output_format]
     if user:
         command[1:1] = ["-u", user]
     result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=20)
-    return len([line for line in result.stdout.splitlines() if line.strip()])
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
 def env_int(name: str) -> int:

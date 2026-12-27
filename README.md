@@ -145,6 +145,24 @@ partition does not cause another burst on every launcher poll.
 python -m shared_worker_pool launcher --config config/shared_worker_pool.json
 ```
 
+### Optional short partition
+
+Set `pool.fallback` to an object such as
+`{"partition":"ada_cpu_short","app":"klb-api","minutes":180,"drain_seconds":1500}`.
+Only enable this for a non-persistent app whose delegate checks
+`SHARED_POOL_CLAIM_DEADLINE` (Unix seconds) before each claim. Size the drain
+window for the longest request plus setup and delivery. A worker uses Slurm's
+end time or its allocation start plus the configured duration. Without either
+timestamp it exits. The supervisor waits for the delegate to finish.
+
+Primary capacity is preferred. The launcher uses idle CPU and unallocated
+memory on additional nodes for overflow, including demand hidden behind
+primary array tasks pending for Priority or Resources. It counts pending
+fallback tasks against both demand and spare slots. The combined pool still
+obeys its job and submission limits. Primary tasks stay queued and can start
+later, so temporary surplus workers retire through the ordinary idle timeout.
+If inventory is unavailable the launcher uses the primary partition.
+
 ## Worker
 
 ```bash
